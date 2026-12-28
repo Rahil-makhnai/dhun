@@ -1,0 +1,27 @@
+# Builds Dhun.ipa on GitHub's Mac, so you don't need Xcode. Download it from the run's Artifacts.
+name: Build Dhun
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use Xcode 27.2
+        run: |
+          app=$(ls -d /Applications/Xcode_27.2*.app 2>/dev/null | head -1)
+          if [[ -n $app ]]; then sudo xcode-select -s "$app"; fi
+          xcodebuild -version
+      - name: Build
+        # Empty, so the script doesn't ask for Last.fm keys
+        run: CI= scripts/build-ipa.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Dhun
+          path: build/Dhun.ipa
+          if-no-files-found: error

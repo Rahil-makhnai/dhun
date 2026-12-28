@@ -1,0 +1,134 @@
+import Foundation
+import Testing
+@testable import YTMAudio
+
+struct WarmingTests {
+    @Test func aGuessIsWarmedBesideTheNextItem() async throws {
+        let files = ["one": try Fixtures.opusWebM(Fixtures.signal(frames: 48_000)), "two": try Fixtures.opusWebM(Fixtures.signal(frames: 48_000))]
+        let playback = OfflinePlayback(files: files)
+        let one = try AudioItem.fixture("one", in: files)
+        let two = try AudioItem.fixture("two", in: files)
+        playback.engine.send { $0.warm(one) }
+        playback.engine.send { $0.warm(two, guess: true) }
+        #expect(await playback.state { [$0.warmed?.item.cacheKey, $0.guessed?.item.cacheKey] } == [one.cacheKey, two.cacheKey])
+        playback.engine.send { $0.warm(two) }
+        #expect(await playback.state { [$0.warmed?.item.cacheKey, $0.guessed?.item.cacheKey] } == [two.cacheKey, nil], "the guess now next moves over")
+    }
+
+    @Test func warmedFetchIsPreservedAcrossTakeWarmedWithFreshItem() async throws {
+        let file = try Fixtures.opusWebM(Fixtures.signal(frames: 480_000))
+        let warmed = RecordingByteSource(MemoryByteSource(files: ["one": file])) { $2 }
+        let freshFetch = RecordingByteSource(MemoryByteSource(files: ["one": file])) { $2 }
+        let url = try #require(URL(string: "https://rr1.googlevideo.com/videoplayback?itag=251&clen=\(file.count)&lmt=1&file=one"))
+        let first = AudioItem(
+            id: "one", url: url, headers: [:], contentLength: Int64(file.count), cacheKey: "one-251", loudnessDB: 0,
+            refresh: { _ in (url: url, headers: [:], fetch: nil) }, fetch: { warmed.bytes(of: url, headers: [:], range: $0) }
+        )
+        let fresh = AudioItem(
+            id: "one", url: url, headers: [:], contentLength: Int64(file.count), cacheKey: "one-251", loudnessDB: 0,
+            refresh: { _ in (url: url, headers: [:], fetch: nil) }, fetch: { freshFetch.bytes(of: url, headers: [:], range: $0) }
+        )
+        let playback = OfflinePlayback(files: [:])
+        playback.engine.send { $0.warm(first) }
+        try await waitSettled(settle: .zero) { await playback.state({ $0.warmed?.loader.available ?? 0 }) >= StreamLoader.warmLength }
+        playback.engine.send { $0.play(fresh, from: 0, paused: false, session: 1) }
+        await playback.renderUntilBuffered()
+        #expect(warmed.noted == [0..<StreamLoader.warmLength, StreamLoader.warmLength..<Int64(file.count)])
+        #expect(freshFetch.noted.isEmpty, "warmed SABR fetch is preserved across takeWarmed")
+    }
+
+    @Test func reusesAWarmedPartialDownloadAcrossRefreshedURLs() async throws {
+        let file = try Fixtures.opusWebM(Fixtures.signal(frames: 480_000))
+        let source = RecordingByteSource(MemoryByteSource(files: ["one": file])) { url, headers, range in
+            (url.absoluteString, headers["User-Agent"] ?? "", range)
+        }
+        let playback = OfflinePlayback(source: source)
+        let firstURL = try #require(URL(string: "https://rr1.googlevideo.com/videoplayback?itag=251&clen=\(file.count)&lmt=1&file=one&sig=a"))
+        let freshURL = try #require(URL(string: "https://rr2.googlevideo.com/videoplayback?itag=251&clen=\(file.count)&lmt=1&file=one&sig=b"))
+        let first = AudioItem(id: "one", url: firstURL, headers: ["User-Agent": "old"], contentLength: Int64(file.count),
+                              cacheKey: "one-251", loudnessDB: 0) { _ in (url: freshURL, headers: ["User-Agent": "new"], fetch: nil) }
+        let fresh = AudioItem(id: "one", url: freshURL, headers: ["User-Agent": "new"], contentLength: Int64(file.count),
+                              cacheKey: "one-251", loudnessDB: 0) { _ in (url: freshURL, headers: ["User-Agent": "new"], fetch: nil) }
+        playback.engine.send { $0.warm(first) }
+        try await waitSettled(settle: .zero) { await playback.state({ $0.warmed?.loader.available ?? 0 }) >= StreamLoader.warmLength }
+        playback.engine.send { $0.play(fresh, from: 0, paused: false, session: 1) }
+        await playback.renderUntilBuffered()
+        let noted = source.noted
+        #expect(noted.count == 2)
+        #expect(noted.first?.0 == firstURL.absoluteString && noted.last?.0 == freshURL.absoluteString)
+        #expect(noted.first?.2 == 0..<StreamLoader.warmLength && noted.first?.1 == "old")
+        #expect(noted.last?.2 == StreamLoader.warmLength..<Int64(file.count) && noted.last?.1 == "new", "reused bytes on disk with refreshed URL and headers")
+    }
+
+    @Test func keepWarmReplacesATinyWarmWithALargerPartialDownload() async throws {
+        let large = try Fixtures.opusWebM(Fixtures.noise(frames: 960_000, seed: 7))
+        let tiny = try Fixtures.opusWebM(Fixtures.signal(frames: 480_000))
+        let stopAt = Int(StreamLoader.warmLength) + 16_384
+        #expect(large.count > stopAt)
+        let files = ["one": try Fixtures.opusWebM(Fixtures.signal(frames: 480_000)), "two": large, "tiny": tiny]
+        let source = StallingByteSource(files: files, stalling: "two", after: stopAt)
+        let playback = OfflinePlayback(source: source)
+        let one = try AudioItem.fixture("one", in: files)
+        let two = try AudioItem.fixture("two", in: files)
+        let warmedItem = try AudioItem.fixture("tiny", in: files)
+        playback.engine.send { $0.play(one, from: 0, paused: false, session: 1) }
+        playback.engine.send { $0.setNext(two, .gapless, session: 1) }
+        try await waitSettled(settle: .zero) { await playback.state({ $0.next?.loader.available ?? 0 }) >= Int64(stopAt) }
+        playback.engine.send { $0.warm(warmedItem) }
+        try await waitSettled(settle: .zero) { await playback.state({ $0.warmed?.loader.available ?? 0 }) >= StreamLoader.warmLength }
+        playback.engine.send { $0.setNext(nil, .gapless, session: 1) }
+        let kept = await playback.state { ($0.warmed?.item.cacheKey, $0.warmed?.loader.available) }
+        #expect(kept.0 == two.cacheKey && kept.1 == Int64(stopAt), "larger partial download kept over tiny warm")
+    }
+
+    @Test func keepWarmPreservesIncomingTracksWarmUpWhenDroppingNext() async throws {
+        let large = try Fixtures.opusWebM(Fixtures.noise(frames: 960_000, seed: 11))
+        let incoming = try Fixtures.opusWebM(Fixtures.signal(frames: 480_000))
+        let stopAt = Int(StreamLoader.warmLength) + 16_384
+        #expect(large.count > stopAt && incoming.count > Int(StreamLoader.warmLength))
+        let files = [
+            "one": try Fixtures.opusWebM(Fixtures.signal(frames: 480_000)),
+            "two": large,
+            "three": incoming,
+        ]
+
+        // Playing a warmed track must not let clear() evict its warm-up with the dropped next track
+        let playSource = RecordingByteSource(StallingByteSource(files: files, stalling: "two", after: stopAt)) { url, _, range in
+            (url.absoluteString, range)
+        }
+        let playback = OfflinePlayback(source: playSource)
+        let one = try AudioItem.fixture("one", in: files)
+        let two = try AudioItem.fixture("two", in: files)
+        let three = try AudioItem.fixture("three", in: files)
+        playback.engine.send { $0.play(one, from: 0, paused: false, session: 1) }
+        playback.engine.send { $0.setNext(two, .gapless, session: 1) }
+        try await waitSettled(settle: .zero) { await playback.state({ $0.next?.loader.available ?? 0 }) >= Int64(stopAt) }
+        playback.engine.send { $0.warm(three) }
+        try await waitSettled(settle: .zero) { await playback.state({ $0.warmed?.loader.available ?? 0 }) >= StreamLoader.warmLength }
+        playback.engine.send { $0.play(three, from: 0, paused: false, session: 2) }
+        await playback.renderUntilBuffered()
+        let threeRanges = playSource.noted.filter { $0.0.contains("three") }.map(\.1)
+        #expect(
+            threeRanges == [0..<StreamLoader.warmLength, StreamLoader.warmLength..<Int64(incoming.count)],
+            "play reuses incoming warm-up instead of evicting it in clear()"
+        )
+
+        // Setting next to a warmed track must not let dropNext() evict its warm-up with the outgoing next track
+        let nextSource = RecordingByteSource(StallingByteSource(files: files, stalling: "two", after: stopAt)) { url, _, range in
+            (url.absoluteString, range)
+        }
+        let nextPlayback = OfflinePlayback(source: nextSource)
+        nextPlayback.engine.send { $0.play(one, from: 0, paused: false, session: 1) }
+        nextPlayback.engine.send { $0.setNext(two, .gapless, session: 1) }
+        try await waitSettled(settle: .zero) { await nextPlayback.state({ $0.next?.loader.available ?? 0 }) >= Int64(stopAt) }
+        nextPlayback.engine.send { $0.warm(three) }
+        try await waitSettled(settle: .zero) { await nextPlayback.state({ $0.warmed?.loader.available ?? 0 }) >= StreamLoader.warmLength }
+        nextPlayback.engine.send { $0.setNext(three, .gapless, session: 1) }
+        try await waitSettled(settle: .zero) { await nextPlayback.state({ $0.next?.loader.available ?? 0 }) >= Int64(incoming.count) }
+        let nextThreeRanges = nextSource.noted.filter { $0.0.contains("three") }.map(\.1)
+        #expect(
+            nextThreeRanges == [0..<StreamLoader.warmLength, StreamLoader.warmLength..<Int64(incoming.count)],
+            "setNext reuses incoming warm-up instead of evicting it in dropNext()"
+        )
+    }
+}

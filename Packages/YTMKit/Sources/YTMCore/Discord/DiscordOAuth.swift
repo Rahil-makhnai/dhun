@@ -1,0 +1,225 @@
+import CryptoKit
+import Foundation
+import Security
+
+public struct DiscordOAuthRequest: Equatable, Sendable {
+    public let authorizeURL: URL
+    public let callbackScheme: String
+    public let state: String
+}
+
+struct DiscordOAuthChallenge: Equatable, Sendable {
+    let verifier: String
+    let state: String
+    let redirectURI: String
+}
+
+struct DiscordTokenResponse: Equatable, Sendable {
+    let accessToken: String
+    let refreshToken: String
+    let expiresIn: Int
+}
+
+enum DiscordOAuthError: Error, Equatable, Sendable {
+    case invalidGrant
+    case stateMismatch
+    case accessDenied
+    case network(String)
+    case rateLimited(Duration)
+}
+
+enum DiscordOAuth {
+    static let authorizeEndpoint = "https://discord.com/oauth2/authorize"
+    static let tokenEndpoint = URL(string: "https://discord.com/api/v10/oauth2/token")
+    static let revokeEndpoint = URL(string: "https://discord.com/api/v10/oauth2/token/revoke")
+    static let scopes = "openid sdk.social_layer_presence"
+
+    private struct TokenPayload: Decodable {
+        let accessToken: String
+        let refreshToken: String?
+        let expiresIn: Int?
+
+        private enum CodingKeys: String, CodingKey {
+            case accessToken = "access_token"
+            case refreshToken = "refresh_token"
+            case expiresIn = "expires_in"
+        }
+    }
+
+    static func makeAuthorizeRequest() throws -> (DiscordOAuthRequest, DiscordOAuthChallenge) {
+        let verifier = try randomBase64URL(byteCount: 64)
+        let state = try randomBase64URL(byteCount: 16)
+        let challenge = codeChallenge(for: verifier)
+        let redirectURI = DiscordPresenceService.redirectURI
+        guard var components = URLComponents(string: authorizeEndpoint) else { throw YTMError.blocked }
+        components.queryItems = [
+            URLQueryItem(name: "client_id", value: DiscordPresenceService.applicationID),
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "redirect_uri", value: redirectURI),
+            URLQueryItem(name: "scope", value: scopes),
+            URLQueryItem(name: "state", value: state),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
+            URLQueryItem(name: "code_challenge", value: challenge),
+        ]
+        guard let url = components.url else { throw YTMError.blocked }
+        return (
+            DiscordOAuthRequest(authorizeURL: url, callbackScheme: DiscordPresenceService.callbackScheme, state: state),
+            DiscordOAuthChallenge(verifier: verifier, state: state, redirectURI: redirectURI)
+        )
+    }
+
+    static func parseCallback(_ url: URL, expected: DiscordOAuthChallenge) throws -> String {
+        guard url.user == nil,
+              url.password == nil,
+              url.port == nil,
+              let expectedRedirect = URL(string: expected.redirectURI),
+              url.scheme?.lowercased() == expectedRedirect.scheme,
+              url.host()?.lowercased() == expectedRedirect.host(),
+              url.path() == expectedRedirect.path()
+        else {
+            throw DiscordOAuthError.stateMismatch
+        }
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let errorValue = try uniqueValue("error", in: items)
+        let state = try uniqueValue("state", in: items)
+        let code = try uniqueValue("code", in: items)
+        if let errorValue {
+            if let state, state != expected.state {
+                throw DiscordOAuthError.stateMismatch
+            }
+            if errorValue == "access_denied" {
+                throw DiscordOAuthError.accessDenied
+            }
+            throw DiscordOAuthError.network(String(localized: "Discord couldn't complete sign-in."))
+        }
+        guard let state, !state.isEmpty, state == expected.state else {
+            throw DiscordOAuthError.stateMismatch
+        }
+        guard let code, isSafeToken(code) else {
+            throw DiscordOAuthError.network(String(localized: "Discord's sign-in response was missing a code."))
+        }
+        return code
+    }
+
+    @concurrent
+    static func exchange(
+        code: String,
+        verifier: String,
+        redirectURI: String,
+        session: URLSession = HTTP.api
+    ) async throws -> DiscordTokenResponse {
+        try await requestTokens(
+            params: [
+                ("client_id", DiscordPresenceService.applicationID),
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", redirectURI),
+                ("code_verifier", verifier),
+            ],
+            session: session
+        )
+    }
+
+    @concurrent
+    static func refresh(
+        refreshToken: String,
+        session: URLSession = HTTP.api
+    ) async throws -> DiscordTokenResponse {
+        guard isSafeToken(refreshToken) else { throw DiscordOAuthError.invalidGrant }
+        return try await requestTokens(
+            params: [
+                ("client_id", DiscordPresenceService.applicationID),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refreshToken),
+            ],
+            session: session
+        )
+    }
+
+    /// Best-effort revocation with a short timeout so sign-out never hangs offline
+    @concurrent
+    static func revoke(
+        token: String,
+        session: URLSession = HTTP.api
+    ) async {
+        guard isSafeToken(token), let url = revokeEndpoint else { return }
+        var request = DiscordAPI.request(url, timeout: 5)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        // No token_type_hint, since sign-in rollback can revoke an access token
+        request.httpBody = HTTP.formEncoded([("client_id", DiscordPresenceService.applicationID), ("token", token)])
+        _ = try? await HTTP.unredirected(request, session: session)
+    }
+
+    static func codeChallenge(for verifier: String) -> String {
+        Data(SHA256.hash(data: Data(verifier.utf8))).base64URLEncodedString()
+    }
+
+    static func isSafeToken(_ token: String) -> Bool {
+        !token.isEmpty && token.allSatisfy { (0x21...0x7E).contains($0.asciiValue ?? 0) }
+    }
+
+    private static func requestTokens(
+        params: [(name: String, value: String)], session: URLSession
+    ) async throws -> DiscordTokenResponse {
+        guard let url = tokenEndpoint else { throw YTMError.blocked }
+        var request = DiscordAPI.request(url)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = HTTP.formEncoded(params)
+
+        let data: Data
+        let http: HTTPURLResponse
+        do {
+            (data, http) = try await HTTP.unredirected(request, session: session)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch let error as URLError {
+            throw DiscordOAuthError.network(YTMError(error).message)
+        } catch {
+            throw DiscordOAuthError.network(String(localized: "Couldn't reach Discord."))
+        }
+        switch http.statusCode {
+        case 200..<300:
+            guard let payload = try? JSONDecoder().decode(TokenPayload.self, from: data),
+                  isSafeToken(payload.accessToken)
+            else {
+                throw DiscordOAuthError.network(String(localized: "Discord's answer couldn't be read."))
+            }
+            if let refreshToken = payload.refreshToken, !refreshToken.isEmpty, !isSafeToken(refreshToken) {
+                throw DiscordOAuthError.network(String(localized: "Discord's answer couldn't be read."))
+            }
+            return DiscordTokenResponse(
+                accessToken: payload.accessToken,
+                refreshToken: payload.refreshToken ?? "",
+                expiresIn: payload.expiresIn ?? 0
+            )
+        case 400, 401:
+            if (try? JSON(data: data))?["error"].string == "invalid_grant" {
+                throw DiscordOAuthError.invalidGrant
+            }
+            throw DiscordOAuthError.network(String(localized: "Discord couldn't complete sign-in."))
+        case 429:
+            throw DiscordOAuthError.rateLimited(DiscordAPI.parseRetryAfter(response: http, body: data))
+        default:
+            throw DiscordOAuthError.network(YTMError(status: http.statusCode).message)
+        }
+    }
+
+    private static func randomBase64URL(byteCount: Int) throws -> String {
+        var bytes = [UInt8](repeating: 0, count: byteCount)
+        guard SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes) == errSecSuccess else {
+            throw DiscordOAuthError.network(String(localized: "Couldn't start Discord sign-in."))
+        }
+        return Data(bytes).base64URLEncodedString()
+    }
+
+    private static func uniqueValue(_ name: String, in items: [URLQueryItem]) throws -> String? {
+        let matches = items.filter { $0.name == name }
+        guard matches.count <= 1 else { throw DiscordOAuthError.stateMismatch }
+        guard let match = matches.first else { return nil }
+        return match.value ?? ""
+    }
+}
